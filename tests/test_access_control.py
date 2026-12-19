@@ -12,12 +12,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from core.access_control import AccessControl, AccessStore, Principal
+from core.access_control import AccessControl, AccessError, AccessStore, Principal
 from tests.test_report_export import api, persisted_api, report, review
 
 
 def bearer(name):
     return {"Authorization": "Bearer " + name + "-token"}
+
+
+def test_multi_role_review_route_requires_sensitive_operator(tmp_path):
+    control = AccessControl("legacy", AccessStore(tmp_path / "policy.sqlite3"))
+    allowed = Principal("ops", "operator", sensitive_read=True, sessions=("s1",))
+    denied = Principal("operator", "operator", sensitive_read=False, sessions=("s1",))
+    control.authorize(allowed, "POST", "/api/sessions/s1/handoffs/review", ["s1"])
+    with pytest.raises(AccessError):
+        control.authorize(denied, "POST", "/api/sessions/s1/handoffs/review", ["s1"])
 
 
 @pytest.fixture
@@ -429,14 +438,24 @@ def test_real_source_inventory_and_analysis_only_handoffs(identities, persisted_
     response = client.post(prefix + "/handoffs", json=request, headers=bearer("ops"))
     assert response.status_code == 200, response.text
     assert response.json()["result"]["verified"] is False
+    batch = {"roles": ["api", "evidence"], "question": "Review evidence gaps independently",
+             "references": [{"ref": "source:repo", "summary": "Routing metadata"}]}
+    response = client.post(prefix + "/handoffs/review", json=batch, headers=bearer("ops"))
+    assert response.status_code == 200, response.text
+    assert response.json()["analysis_only"] is True and response.json()["verified"] is False
+    assert len(response.json()["results"]) == 2
+    assert all(result["verified"] is False for result in response.json()["results"])
+    assert client.post(prefix + "/handoffs/review", json=batch, headers=bearer("operator")).status_code == 403
+    assert client.post(prefix + "/handoffs/review", json={**batch, "roles": ["api"]}, headers=bearer("ops")).status_code == 400
+    assert client.post(prefix + "/handoffs/review", json=batch, headers=bearer("ops")).status_code == 429
     records = client.get(prefix + "/handoffs", headers=bearer("ops")).json()["handoffs"]
-    assert len(records) == 1
+    assert len(records) == 3
     assert "Review routing" not in json.dumps(records)
     for foreign in ("source:foreign", "finding:foreign", "evidence:foreign"):
         request["references"][0]["ref"] = foreign
         assert client.post(prefix + "/handoffs", json=request, headers=bearer("ops")).status_code == 400
     assert client.get("/api/sessions/foreign/handoffs", headers=bearer("ops")).status_code == 403
-    assert connector.ask_raw_async.await_count == 1
+    assert connector.ask_raw_async.await_count == 3
 
 
 def test_assessment_uses_frozen_scope_for_import_cached_and_loaded_updates(scoped_api, monkeypatch):

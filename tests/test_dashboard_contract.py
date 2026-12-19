@@ -185,7 +185,8 @@ def test_session_creation_runtime_gates(dashboard, authorized, preflight_ready, 
     assert len(start_calls) == starts
     if authorized:
         assert calls[0][0:2] == ("POST", "/preflight")
-        assert calls[0][2] == {"target": "127.0.0.1", "authorization_confirmed": True}
+        assert calls[0][2] == {"target": "127.0.0.1", "authorization_confirmed": True,
+                               "full_auto": False}
     else:
         assert not calls
     if starts:
@@ -445,7 +446,8 @@ def test_dashboard_preflight_payload_passes_actual_main_validator(dashboard, rou
     dashboard["st"].values.update({"Target IP / Domain / Subnet *": "127.0.0.1", "🚀 Start New Session": True,
         "I confirm I own this target or have explicit written authorization to test it, and I accept responsibility for this engagement.": True})
     dashboard["show_new_session"]()
-    assert submitted == [{"target": "127.0.0.1", "authorization_confirmed": True}]
+    assert submitted == [{"target": "127.0.0.1", "authorization_confirmed": True,
+                          "full_auto": False}]
     with pytest.raises(routes.error) as rejected:
         routes.call("evaluate_configuration_preflight", payload={"ip": "127.0.0.1", "authorization_confirmed": True})
     assert rejected.value.status_code == 400
@@ -668,12 +670,44 @@ def test_handoff_form_uses_actual_request_and_result_contract(dashboard, routes)
     assert dashboard["st"].session_state["handoff_result_s1"]["verified"] is False
 
 
+def test_multi_role_review_is_operator_triggered_and_stays_analysis_only(dashboard):
+    calls = []
+
+    def api(method, path, payload=None):
+        calls.append((method, path, payload))
+        if path.endswith("/sources"):
+            return {"sources": [{"source_id": "repo"}]}
+        if path.endswith("/handoffs/review") and method == "POST":
+            return {"analysis_only": True, "verified": False, "results": [
+                {"role": "api", "status": "analysis", "hypotheses": ["Check response contract"]},
+                {"role": "evidence", "status": "analysis", "missing_evidence": ["Independent evidence"]},
+            ]}
+        return {"handoffs": []}
+
+    dashboard["dashboard_api"] = api
+    dashboard["st"].values.update({
+        "Analysis roles": ["api", "evidence"],
+        "Review question": "Review evidence quality",
+        "Session references for review": ["source:repo"],
+        "Run Bounded Multi-role Review": True,
+    })
+    dashboard["show_sources_and_handoffs"]("s1", {})
+    post = next(call for call in calls if call[0] == "POST")
+    assert post == ("POST", "/sessions/s1/handoffs/review", {
+        "roles": ["api", "evidence"], "question": "Review evidence quality",
+        "references": [{"ref": "source:repo", "summary": ""}],
+    })
+    assert "No result is a finding or verification" in repr(dashboard["st"].output)
+    assert len(dashboard["st"].session_state["handoff_review_result_s1"]) == 2
+
+
 def test_reviewers_cannot_dispatch_handoffs_and_viewers_do_not_fetch_sensitive_panels(dashboard):
     calls = []
     dashboard["dashboard_api"] = lambda *args, **kwargs: calls.append(args) or {}
     st = dashboard["st"]
     st.session_state["dashboard_identity"] = {"role": "reviewer", "sensitive_read": True}
     st.values["Run Analysis-Only Handoff"] = True
+    st.values["Run Bounded Multi-role Review"] = True
     dashboard["show_sources_and_handoffs"]("s1", {})
     assert all(call[0] == "GET" for call in calls)
     calls.clear()

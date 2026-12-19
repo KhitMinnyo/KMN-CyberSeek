@@ -209,7 +209,7 @@ class AccessControl:
                 return
             elif principal.role == "operator" and (
                     suffix in {"full_auto", "complete", "cancel", "start", "analyze", "resume", "steer", "restart", "rescan"}
-                    or (principal.sensitive and suffix in {"assessment/import", "assessment/coverage", "sources/import", "handoffs"})
+                     or (principal.sensitive and suffix in {"assessment/import", "assessment/coverage", "sources/import", "handoffs", "handoffs/review"})
                     or (principal.sensitive and suffix.startswith(("shells/", "pivot/")))):
                 return
             if suffix == "ask" and principal.role in {"operator", "reviewer"} and principal.sensitive:

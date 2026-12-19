@@ -62,6 +62,8 @@ def build_report_snapshot(report):
     session = select(report.get("session", {}), (
         "session_id", "target_ip", "target_domain", "created_at", "status",
         "current_stage", "objective_complete", "objective_progress",
+        "full_auto", "auto_approve_low_medium", "full_auto_requested", "full_auto_active",
+        "full_auto_eligible", "full_auto_global", "full_auto_block_reason",
     ))
     raw_completeness = report.get("completeness") or {}
     verdict = raw_completeness.get("verdict", "unknown")

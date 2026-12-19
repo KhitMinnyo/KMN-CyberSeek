@@ -107,3 +107,12 @@ def test_docker_requires_plan_network_and_tool_attestation(monkeypatch):
     monkeypatch.setenv("KMN_DOCKER_NETWORK_POLICY_ATTESTED", "true")
     monkeypatch.setenv("KMN_DOCKER_TOOLS_ATTESTED", "true")
     assert evaluate()["ready"]
+
+
+def test_requested_full_auto_is_a_required_preflight_gate():
+    result = evaluate(full_auto=True, scope_allowlist="127.0.0.1")
+    assert not result["ready"]
+    check = next(item for item in result["checks"] if item["name"] == "full_auto_policy")
+    assert check["required"] and not check["ready"]
+    assert result["automation"]["requested"] is True
+    assert result["automation"]["active"] is False

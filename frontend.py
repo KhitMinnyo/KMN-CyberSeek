@@ -1128,6 +1128,7 @@ def show_new_session():
             preflight = dashboard_api("POST", "/preflight", {
                 "target": target_ip,
                 "authorization_confirmed": authorization_confirmed,
+                "full_auto": full_auto_checkbox,
             })
             if not render_checks(preflight):
                 return
@@ -1658,23 +1659,39 @@ def show_session_overview(session_details: Dict):
 
     # ── Fully Autonomous toggle — per-session, lab-only ────────────────────────
     _full_auto_on = bool(session_details.get("full_auto", False))
+    _full_auto_active = bool(session_details.get("full_auto_active", _full_auto_on))
+    _full_auto_requested = bool(session_details.get("full_auto_requested", _full_auto_on))
+    _full_auto_eligible = bool(session_details.get("full_auto_eligible", True))
+    _full_auto_global = bool(session_details.get("full_auto_global", False))
+    _full_auto_reason = session_details.get("full_auto_block_reason")
     fa_col1, fa_col2 = st.columns([3, 1])
     with fa_col1:
-        if _full_auto_on:
+        if _full_auto_active:
             st.success(
                 "⚡ **Fully Autonomous** is ON — commands execute without approval "
                 "prompts (HIGH-risk still passes the self-critique safety check). "
                 "Use only for authorized lab targets."
+            )
+        elif _full_auto_requested:
+            st.warning(
+                "Fully Autonomous was requested but is blocked by the execution policy: "
+                f"{_full_auto_reason or 'operator review is required'}"
             )
         else:
             st.caption(
                 "⚡ Fully Autonomous is OFF — HIGH-risk and policy-blocked commands "
                 "wait for your approval."
             )
+            if _full_auto_reason:
+                st.caption(f"Full-auto eligibility: {_full_auto_reason}")
     with fa_col2:
         _fa_label = "Turn Off" if _full_auto_on else "Turn On"
         if st.button(f"⚡ {_fa_label}", key=f"toggle_full_auto_{session_id}",
-                     use_container_width=True, disabled=not can_operate()):
+                     help=("Disable global FULL_AUTO_MODE in Settings to change this session's override."
+                           if _full_auto_global else _full_auto_reason),
+                     use_container_width=True,
+                     disabled=(not can_operate() or _full_auto_global
+                               or (not _full_auto_eligible and not _full_auto_on))):
             if set_session_full_auto(session_id, not _full_auto_on):
                 time.sleep(0.3)
                 st.rerun()
@@ -2649,6 +2666,35 @@ def show_sources_and_handoffs(session_id, snapshot):
         result = st.session_state[result_key]
         st.caption("Untrusted, server-redacted specialist analysis. Not runtime evidence; never treated as verification.")
         st.write({k: result[k] for k in ("handoff_id", "role", "status", "uncertainty", "hypotheses", "missing_evidence", "citations") if k in result})
+
+    st.markdown("#### Bounded Multi-role Review")
+    st.warning("Selected specialists analyze only the supplied session references. They cannot run tools, create findings, verify issues, or change coverage.")
+    st.caption("Each selected role consumes one of the session's four persisted specialist handoffs.")
+    batch_key = f"handoff_review_result_{session_id}"
+    with st.form(f"handoff_review_{session_id}"):
+        roles = st.multiselect(
+            "Analysis roles", ["authorization", "api", "source", "evidence"],
+            default=["api", "evidence"], max_selections=4,
+        )
+        review_question = st.text_area("Review question", max_chars=4096, key=f"review_question_{session_id}")
+        review_refs = st.multiselect("Session references for review", references, key=f"review_refs_{session_id}")
+        if st.form_submit_button("Run Bounded Multi-role Review", disabled=not can_operate()) and can_operate():
+            payload = {"roles": roles, "question": review_question.strip(),
+                       "references": [{"ref": ref, "summary": ""} for ref in review_refs]}
+            st.session_state.pop(batch_key, None)
+            if not 2 <= len(roles) <= 4 or not review_question.strip() or not review_refs:
+                st.error("Choose two to four roles, a question, and at least one session reference.")
+            else:
+                response = dashboard_api("POST", path + "/handoffs/review", payload)
+                if response.get("error"):
+                    st.error(response["error"])
+                else:
+                    st.session_state[batch_key] = response.get("results", [])
+    if batch_key in st.session_state:
+        st.caption("These are independent, untrusted hypotheses. No result is a finding or verification.")
+        for result in st.session_state[batch_key]:
+            st.write({k: result[k] for k in ("role", "status", "uncertainty", "hypotheses", "missing_evidence", "citations") if k in result})
+
     handoffs = dashboard_api("GET", path + "/handoffs")
     if handoffs.get("error"):
         st.info("Handoff audit history unavailable.")

@@ -101,8 +101,9 @@ from core.msf_rpc import MsfRpcClient
 from core.observations import prompt_observation, project_untrusted_output
 from core.command_runner import backend_config_from_env, execution_slot, plan_command, plan_execution, run_subprocess
 from core.finding_verification import assess_finding
-from core.preflight import evaluate_preflight
+from core.preflight import evaluate_preflight, full_auto_block_reason
 from core.run_policy import evaluate_completeness, check_identity
+from core.credential_vault import CredentialVault, CredentialVaultError
 
 logger = logging.getLogger(__name__)
 _EXECUTION_EPOCH = contextvars.ContextVar("orchestrator_execution_epoch", default=None)
@@ -869,6 +870,7 @@ class Session:
         # an isolated lab while other sessions still stop for approval. See every
         # `FULL_AUTO_MODE or session.full_auto` check in this module.
         self.full_auto: bool = full_auto
+        self._full_auto_reapproval_required: bool = False
         self.max_auto_depth = 15  # Full-auto replans; convenience mode checkpoints for approval
         self.auto_depth_counter = 0  # Current count of consecutive auto-executed commands
         self.last_auto_success = False  # Track if last auto-execution found something critical
@@ -1356,6 +1358,10 @@ class Orchestrator:
                 cursor.execute("ALTER TABLE credentials ADD COLUMN validated BOOLEAN DEFAULT FALSE")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+            try:
+                cursor.execute("ALTER TABLE credentials ADD COLUMN secret_fingerprint TEXT")
+            except sqlite3.OperationalError:
+                pass  # Column already exists
 
             # Create scheduled_scans table - recurring scan configurations.
             # The background scheduler (see core/scheduler.py, wired via main.py)
@@ -1565,10 +1571,55 @@ class Orchestrator:
 
             conn.commit()
             conn.close()
+            self._migrate_credential_secrets()
             logger.info(f"Database initialized at {self.db_path}")
             
         except sqlite3.Error as e:
             logger.error(f"Failed to initialize database: {e}")
+
+    def _migrate_credential_secrets(self):
+        """Encrypt legacy credential rows before loading them into session memory."""
+        conn = self._db_connect()
+        try:
+            conn.execute("PRAGMA secure_delete=ON")
+            rows = conn.execute("SELECT id,secret,secret_fingerprint FROM credentials ORDER BY id").fetchall()
+            encrypted_rows_exist = any(CredentialVault.is_encrypted(row[1]) for row in rows)
+            vault = (CredentialVault.from_environment(encrypted_rows_exist=encrypted_rows_exist)
+                     if rows else None)
+            changed = False
+            with conn:
+                for row_id, stored_secret, fingerprint in rows:
+                    secret = vault.decrypt(stored_secret)
+                    encrypted = vault.encrypt(secret)
+                    new_fingerprint = vault.fingerprint(secret)
+                    if stored_secret != encrypted or fingerprint != new_fingerprint:
+                        conn.execute(
+                            "UPDATE credentials SET secret=?,secret_fingerprint=? WHERE id=?",
+                            (encrypted, new_fingerprint, row_id),
+                        )
+                        changed = True
+                for session_id, payload in conn.execute(
+                    "SELECT session_id,record_json FROM sessions WHERE record_json IS NOT NULL"
+                ).fetchall():
+                    try:
+                        snapshot = json.loads(payload or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(snapshot, dict) and "credentials" in snapshot:
+                        snapshot.pop("credentials", None)
+                        conn.execute("UPDATE sessions SET record_json=? WHERE session_id=?",
+                                     (json.dumps(snapshot, ensure_ascii=False), session_id))
+                        changed = True
+            if vault is not None:
+                self._credential_vault = vault
+            if changed:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except CredentialVaultError:
+            raise
+        finally:
+            conn.close()
 
     def _db_connect(self):
         """Open a contention-tolerant SQLite connection."""
@@ -1702,9 +1753,14 @@ class Orchestrator:
         session = self.sessions.get(session_id) or self._read_session_snapshot(session_id)
         if not session:
             raise ValueError("Session not found")
-        return evaluate_preflight(session.target_ip, session.authorization_confirmed,
-                                  session.scope_allowlist, self.ai_connector,
-                                  getattr(self, "scanner", None))
+        result = evaluate_preflight(session.target_ip, session.authorization_confirmed,
+                                    session.scope_allowlist, self.ai_connector,
+                                    getattr(self, "scanner", None),
+                                    full_auto=FULL_AUTO_MODE or session.full_auto)
+        result["automation"] = self._full_auto_state(
+            session, runtime=session_id in self.sessions
+        )
+        return result
 
     def _require_preflight(self, session_id):
         # __new__ reasoning harnesses explicitly replace persistence and inference.
@@ -1732,7 +1788,7 @@ class Orchestrator:
                                or k in {"KMN_EXECUTION_BACKEND", "AUTONOMOUS_SHELL_COMPOSITION", "AUTONOMOUS_RUNTIME_COMMANDS"}},
                   "scope": session.scope_allowlist, "authorization": session.authorization_confirmed,
                   "purpose": purpose, "provider": vars(self.ai_connector).get("provider"),
-                  "full_auto": FULL_AUTO_MODE or session.full_auto, "auto_approve": session.auto_approve,
+                  "full_auto": self._full_auto_active(session), "auto_approve": session.auto_approve,
                   "features": get_feature_flags(), "command_timeout": COMMAND_TIMEOUT,
                   "model": {key: value for key, value in vars(self.ai_connector).items()
                             if key in {"local_model", "api_model", "requested_provider"} and isinstance(value, str)}}
@@ -2113,6 +2169,10 @@ class Orchestrator:
 
         session = Session(session_id, target_ip, target_domain, auto_approve, authorization_confirmed,
                            full_auto=full_auto)
+        if full_auto:
+            reason = self._full_auto_block_reason(session)
+            if reason:
+                raise ValueError(f"Full-auto is unavailable: {reason}")
         session.max_auto_depth = max_auto_depth  # Allow customizing max auto depth
         # Per-session engagement objective. Falls back to the Session default
         # ("highest privilege") when the operator doesn't specify one.
@@ -2164,12 +2224,49 @@ class Orchestrator:
         logger.info(f"Created new session: {session_id} for target {target_ip} (auto_approve: {auto_approve}, max_auto_depth: {max_auto_depth}, full_auto: {full_auto})")
         return session_id
 
+    def _full_auto_block_reason(self, session) -> Optional[str]:
+        return full_auto_block_reason(
+            (session.target_ip, session.target_domain),
+            session.authorization_confirmed,
+            session.scope_allowlist,
+        )
+
+    def _full_auto_state(self, session, *, runtime=True) -> Dict:
+        requested = FULL_AUTO_MODE or bool(session.full_auto)
+        config_reason = self._full_auto_block_reason(session) if runtime else "Historical sessions cannot execute commands"
+        eligible = config_reason is None
+        if not runtime:
+            reason = config_reason if requested else None
+        elif getattr(session, "_full_auto_reapproval_required", False):
+            reason = "Operator review and explicit re-enablement are required after restart"
+        else:
+            reason = config_reason
+        active = requested and eligible and not getattr(session, "_full_auto_reapproval_required", False)
+        return {"requested": requested, "active": active, "eligible": eligible,
+                "global": bool(FULL_AUTO_MODE), "reason": reason}
+
+    def _full_auto_active(self, session) -> bool:
+        state = self._full_auto_state(session)
+        reason = state["reason"]
+        if reason:
+            if state["requested"] and not getattr(session, "_full_auto_block_reason_reported", False):
+                logger.warning("Full-auto blocked for session %s: %s", session.session_id, reason)
+                session._full_auto_block_reason_reported = True
+            return False
+        return state["active"]
+
     def set_session_full_auto(self, session_id: str, enabled: bool) -> bool:
         """Toggle per-session Fully Autonomous mode on an existing session (see
         Session.full_auto). Returns False if the session doesn't exist."""
         session = self.sessions.get(session_id)
         if not session:
             return False
+        if enabled:
+            reason = self._full_auto_block_reason(session)
+            if reason:
+                raise ValueError(f"Full-auto is unavailable: {reason}")
+            session._full_auto_reapproval_required = False
+            session._full_auto_block_reason_reported = False
         session.full_auto = bool(enabled)
         try:
             conn = self._db_connect()
@@ -3104,7 +3201,8 @@ class Orchestrator:
             return True
 
         is_high_risk = self.requires_approval(command)
-        if force_auto or FULL_AUTO_MODE or session.full_auto or (session.auto_approve and not is_high_risk):
+        if (self._full_auto_active(session) or (force_auto and not is_high_risk)
+                or (session.auto_approve and not is_high_risk)):
             policy_error = self._execution_gate(
                 session.session_id, command, "playbook"
             )
@@ -3270,20 +3368,13 @@ Discovered Services: {len(session.discovered_services)}
 Credentials Found: {len(session.credentials)}
 Active Shells: {len(_active_shells)}{_shell_ctx}
 
-=== DISCOVERED CREDENTIALS (embed directly in command flags — NEVER rely on interactive prompts) ===
+=== SESSION CREDENTIAL AVAILABILITY (secret values are withheld from the model) ===
 {self._format_credentials_for_ai(session)}
-CREDENTIAL EMBEDDING RULES:
-- smbclient:          smbclient //ip/share -U 'user%pass'   (drop -N when creds are available)
-- enum4linux:         enum4linux -u user -p pass -a ip
-- enum4linux-ng:      enum4linux-ng -u user -p pass -A ip
-- crackmapexec/nxc:   crackmapexec smb ip -u user -p pass
-- rpcclient:          rpcclient -U 'user%pass' ip
-- evil-winrm:         evil-winrm -i ip -u user -p pass
-- ssh:                sshpass -p 'pass' ssh user@ip OR ssh -i keyfile user@ip
-- mysql:              mysql -h ip -u user -ppass (no space before pass)
-- mssql (impacket):   mssqlclient.py user:pass@ip
-- ftp:                ftp -n ip <<< $'user user\\npass pass\\n...'
-If NO credentials found: use null/anonymous session flags (-N, -U "", anonymous).
+Never request, invent, print, or embed a password, hash, token, or other secret in
+reasoning or a suggested command. The local execution adapter may apply an
+already-stored session credential to a supported command after policy checks.
+Suggest only the intended protocol/tool and in-scope target. If no credential is
+available, use an anonymous/read-only mode or ask the operator.
 
 === DOMAIN / WEB ATTACK SURFACE ===
 Discovered Subdomains ({len(session.discovered_subdomains)}):
@@ -3368,7 +3459,7 @@ If Target Domain is provided ({session.target_domain}), ALWAYS use the domain na
             # FULL_AUTO_MODE (global) or session.full_auto (per-session) is the
             # only mode that bypasses HIGH-risk approval. auto_approve is a
             # LOW/MEDIUM convenience setting only.
-            if FULL_AUTO_MODE or session.full_auto or (session.auto_approve and _decision_risk in {"low", "medium"}):
+            if self._full_auto_active(session) or (session.auto_approve and _decision_risk in {"low", "medium"}):
                 session.status = "executing"
             else:
                 session.status = "ready"
@@ -3388,7 +3479,8 @@ If Target Domain is provided ({session.target_domain}), ALWAYS use the domain na
 
             # Kick off execution or queue for approval.
             is_high_risk = self.requires_approval(_cmd) or _decision_risk == "high"
-            if safe_only or FULL_AUTO_MODE or session.full_auto or (session.auto_approve and not is_high_risk):
+            if (self._full_auto_active(session) or (safe_only and not is_high_risk)
+                    or (session.auto_approve and not is_high_risk)):
                 automated_error = self._execution_gate(
                     session_id, _cmd,
                     execution_mode=(
@@ -4935,7 +5027,7 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
             # FULL_AUTO_MODE (global) or session.full_auto (per-session) skips
             # approval prompts, but it must not skip the deterministic execution
             # policy.
-            if FULL_AUTO_MODE or session.full_auto:
+            if self._full_auto_active(session):
                 should_auto_execute = bool(ai_response.suggested_command)
                 # SELF-CRITIQUE GATE: in fully-autonomous mode there is no human
                 # to catch a bad high-risk move. Before executing a HIGH-risk
@@ -5031,7 +5123,7 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
             # discarding the stale proposal and forcing a fresh strategic turn;
             # convenience auto-approve pauses for explicit operator approval.
             if should_auto_execute and session.auto_depth_counter >= session.max_auto_depth:
-                if FULL_AUTO_MODE or session.full_auto:
+                if self._full_auto_active(session):
                     logger.info(
                         f"Session {session_id} reached auto-depth {session.max_auto_depth}; "
                         "forcing a fresh strategic re-plan."
@@ -5467,14 +5559,14 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
                 "scope_allowlist = ?, last_activity_at = ?, pause_reason = ?, pivot_state = ?, record_json = ? "
                 "WHERE session_id = ?",
                 (session.current_stage, session.status,
-                 json.dumps(session.exhausted_services), session.scope_allowlist,
+                json.dumps(session.exhausted_services), session.scope_allowlist,
                   session.last_activity_at, session.pause_reason,
                   json.dumps({
                       "routes": session.pivot_routes,
                       "port_forwards": session.port_forwards,
                       "socks_proxies": session.socks_proxies,
                    }), json.dumps({k: v for k, v in vars(session).items()
-                                    if not k.startswith("_")}, default=str), session_id),
+                                     if not k.startswith("_") and k != "credentials"}, default=str), session_id),
             )
             conn.commit()
             conn.close()
@@ -6845,7 +6937,7 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
                     if self._looks_guessed_credential(session, username, secret, command):
                         logger.info(
                             f"Skipping junk/guessed credential for session {session_id}: "
-                            f"user={username!r} secret={secret[:12]!r} — looks like a "
+                            f"user={username!r} — candidate looks like a "
                             f"version/date/target-derived string, not a real credential."
                         )
                         continue
@@ -7029,7 +7121,7 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
             session.ai_decisions.append(_d)
             self._save_ai_decision(session_id, _d)
 
-            if FULL_AUTO_MODE or session.full_auto:
+            if self._full_auto_active(session):
                 try:
                     asyncio.get_event_loop().create_task(
                         self.execute_command(
@@ -7048,30 +7140,33 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
             logger.info(
                 f"Session {session_id}: dispatched {dispatched} credential-reuse "
                 f"check(s) for user={cred.get('username')!r} "
-                f"({'auto' if (FULL_AUTO_MODE or session.full_auto) else 'queued for approval'})."
+                f"({'auto' if self._full_auto_active(session) else 'queued for approval'})."
             )
 
     def _save_credential_db(self, session_id: str, record: Dict):
         if self._stale_execution(session_id):
             return
         try:
+            vault = self.__dict__.get("_credential_vault") or CredentialVault.from_environment()
+            self._credential_vault = vault
+            secret = record["secret"]
             conn = sqlite3.connect(self.db_path)
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO credentials (
                     session_id, username, secret, secret_type, service, host, port,
-                    source_command, discovered_at, validated
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_command, discovered_at, validated, secret_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
-                session_id, record["username"], record["secret"], record.get("secret_type", "password"),
+                session_id, record["username"], vault.encrypt(secret), record.get("secret_type", "password"),
                 record.get("service"), record.get("host"), record.get("port"),
                 record.get("source_command"), record.get("discovered_at"),
-                bool(record.get("validated", False))
+                bool(record.get("validated", False)), vault.fingerprint(secret)
             ))
             conn.commit()
             conn.close()
-        except sqlite3.Error as e:
-            logger.error(f"Failed to save credential to database: {e}")
+        except (sqlite3.Error, CredentialVaultError) as e:
+            logger.error(f"Failed to save credential to database: {type(e).__name__}")
 
     def _mark_credential_validated(self, session_id: str, cred: Dict) -> None:
         """Persist validation only after the caller has checked positive service proof."""
@@ -7079,16 +7174,17 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
             return
         cred["validated"] = True
         try:
+            vault = self.__dict__.get("_credential_vault") or CredentialVault.from_environment()
             conn = self._db_connect()
             cursor = conn.cursor()
             cursor.execute('''
                 UPDATE credentials SET validated = 1
-                WHERE session_id = ? AND username = ? AND secret = ?
-            ''', (session_id, cred.get("username"), cred.get("secret")))
+                WHERE session_id = ? AND username = ? AND secret_fingerprint = ?
+            ''', (session_id, cred.get("username"), vault.fingerprint(cred.get("secret", ""))))
             conn.commit()
             conn.close()
-        except sqlite3.Error as e:
-            logger.warning(f"Failed to persist credential validation for session {session_id}: {e}")
+        except (sqlite3.Error, CredentialVaultError) as e:
+            logger.warning(f"Failed to persist credential validation for session {session_id}: {type(e).__name__}")
 
     def get_credentials(self, session_id: str) -> List[Dict]:
         """Return in-memory credential list for a session (fast path)."""
@@ -7742,13 +7838,20 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
                 (session_id, target_ip, target_domain, status, current_stage,
                  auto_approve, authorization_confirmed,
                  db_objective, db_plan_json, db_reflections_json,
-                  db_progress, db_progress_note, db_complete,
-                   db_exhausted_json, db_scope, db_last_activity,
-                   db_pause_reason, db_pivot_state, db_full_auto) = session_row
+                    db_progress, db_progress_note, db_complete,
+                    db_exhausted_json, db_scope, db_last_activity,
+                    db_pause_reason, db_pivot_state, db_full_auto) = session_row
+                recovery_full_auto = bool(db_full_auto or FULL_AUTO_MODE)
 
                 # Create session object
                 session = Session(session_id, target_ip, target_domain, auto_approve, bool(authorization_confirmed),
                                    full_auto=bool(db_full_auto))
+                if recovery_full_auto:
+                    cursor.execute(
+                        "UPDATE sessions SET full_auto_mode=0,status='paused',"
+                        "pause_reason='operator_resume_required' WHERE session_id=?",
+                        (session_id,),
+                    )
                 session.status = status
                 session.current_stage = current_stage
                 session.scope_allowlist = db_scope or session.scope_allowlist
@@ -7917,7 +8020,7 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
                     (username, secret, secret_type, service, host, port, source_command,
                      discovered_at, validated) = cred_row
                     session.credentials.append({
-                        "username": username, "secret": secret, "secret_type": secret_type,
+                        "username": username, "secret": self._credential_vault.decrypt(secret), "secret_type": secret_type,
                         "service": service, "host": host, "port": port,
                         "source_command": source_command, "discovered_at": discovered_at,
                         "validated": bool(validated),
@@ -8003,6 +8106,13 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
                     for key, value in vars(snapshot).items():
                         if not key.startswith("_"):
                             setattr(session, key, value)
+                if recovery_full_auto:
+                    # Apply after restoring the JSON snapshot so a stale public
+                    # full_auto field cannot override the restart boundary.
+                    session.full_auto = False
+                    session._full_auto_reapproval_required = True
+                    session.status = "paused"
+                    session.pause_reason = "operator_resume_required"
                 self.sessions[session_id] = session
                 logger.info(f"Restored session {session_id} with {len(session.commands_executed)} commands, {len(session.discovered_services)} services")
 
@@ -8025,7 +8135,9 @@ Domain rule: If Target Domain is provided ({session.target_domain}), use domain 
                     session.status = "paused"
                     session.pause_reason = "needs_reconciliation"
                     cursor.execute("UPDATE sessions SET status='paused',pause_reason='needs_reconciliation' WHERE session_id=?", (session_id,))
-                if session.status in ("scanning", "analyzing", "executing", "ready") and not waiting_for_approval and not unresolved:
+                if (session.status in ("scanning", "analyzing", "executing", "ready")
+                        and not waiting_for_approval and not unresolved
+                        and not getattr(session, "_full_auto_reapproval_required", False)):
                     has_scan_data = bool(session.scan_results or session.discovered_hosts)
                     self._sessions_to_auto_resume.append({
                         "session_id": session_id,
@@ -8950,7 +9062,7 @@ Web apps: {prompt_observation(webapps, 3000)}
             for s in session.discovered_services[:25]
         ) or "none"
         creds = ", ".join(
-            f"{c.get('username','?')}@{c.get('service','?')}" for c in session.credentials[:10]
+            f"{c.get('secret_type','credential')}@{c.get('service','?')}" for c in session.credentials[:10]
         ) or "none"
         vulns = "; ".join(
             f"{v.get('name','?')}[{v.get('risk_level','?')}]" for v in session.vulnerabilities[:12]
@@ -9779,12 +9891,12 @@ Web apps: {prompt_observation(webapps, 3000)}
             # Credentials found (useful for reuse tracking)
             found_credentials = [
                 {
-                    'username': c.get('username', ''),
+                    'credential_ref': f"credential-{index}",
                     'service': c.get('service', ''),
                     'host': c.get('host', ''),
                     'secret_type': c.get('secret_type', ''),
                 }
-                for c in session.credentials[-10:]
+                for index, c in enumerate(session.credentials[-10:], 1)
             ]
 
             # ── Semantic recall of older findings ─────────────────────────────
@@ -9901,30 +10013,17 @@ Web apps: {prompt_observation(webapps, 3000)}
         return "\n".join(lines)
 
     def _format_credentials_for_ai(self, session) -> str:
-        """Format discovered credentials for inclusion in the AI prompt.
-
-        Local models may receive the full username + secret so the AI can embed
-        them directly in command flags. Remote providers receive only a masked
-        secret; the execution gateway injects the real value locally when a
-        supported command runs.
-        Shows at most 10 most recent credentials to keep token usage bounded.
-        Returns a ready-to-paste summary string, or 'None discovered yet.'
-        """
+        """Expose credential availability metadata without usernames or secrets."""
         if not session.credentials:
             return "None discovered yet."
         lines = []
-        for c in session.credentials[-10:]:
-            user    = c.get('username', '?')
-            secret  = c.get('secret', '')
-            if getattr(self.ai_connector, "provider", "local") == "api":
-                secret = "<redacted-local-injection>"
-            stype   = c.get('secret_type', 'password')
-            service = c.get('service') or c.get('host') or '?'
-            host    = c.get('host', '')
-            parts = [f"  {user}:{secret}  [{stype}]  service={service}"]
-            if host and host != service:
-                parts.append(f"  host={host}")
-            lines.append("".join(parts))
+        for index, credential in enumerate(session.credentials[-10:], 1):
+            service = credential.get("service") or "unknown"
+            host = credential.get("host") or "unknown"
+            lines.append(
+                f"  credential-{index} type={credential.get('secret_type', 'password')} "
+                f"service={service} host={host} validated={bool(credential.get('validated'))}"
+            )
         return "\n".join(lines)
 
     def _summarize_vulnerabilities(self, session: Session) -> List[Dict]:
@@ -10066,7 +10165,20 @@ Web apps: {prompt_observation(webapps, 3000)}
                             or proof.get("signal") == "windows-rce" and _is_windows_rce_proof(command, output)):
                         if proof not in session.compromise_evidence:
                             session.compromise_evidence.append(proof)
-            session.credentials = [dict(r) for r in conn.execute("SELECT * FROM credentials WHERE session_id=? ORDER BY id", (session_id,))]
+            credential_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM credentials WHERE session_id=? ORDER BY id", (session_id,)
+            )]
+            if credential_rows:
+                vault = self.__dict__.get("_credential_vault")
+                if vault is None:
+                    vault = CredentialVault.from_environment(
+                        encrypted_rows_exist=any(CredentialVault.is_encrypted(row["secret"])
+                                                 for row in credential_rows)
+                    )
+                    self._credential_vault = vault
+                for credential in credential_rows:
+                    credential["secret"] = vault.decrypt(credential["secret"])
+            session.credentials = credential_rows
             session.ai_decisions = [dict(r) for r in conn.execute("SELECT * FROM ai_decisions WHERE session_id=? ORDER BY id", (session_id,))]
             for decision in session.ai_decisions:
                 if decision.get("context") == "operator_instruction":
@@ -10127,6 +10239,15 @@ Web apps: {prompt_observation(webapps, 3000)}
                 ),
             }
         }
+        auto_policy = self._full_auto_state(session, runtime=not historical)
+        report["session"].update({
+            "auto_approve_low_medium": bool(session.auto_approve),
+            "full_auto_requested": bool(FULL_AUTO_MODE or session.full_auto),
+            "full_auto_active": auto_policy["active"],
+            "full_auto_eligible": auto_policy["eligible"],
+            "full_auto_global": bool(FULL_AUTO_MODE),
+            "full_auto_block_reason": auto_policy["reason"],
+        })
         report = copy.deepcopy(report)
         completeness = self.get_session_completeness(session_id)
         report["completeness"] = completeness

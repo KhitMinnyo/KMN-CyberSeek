@@ -28,6 +28,7 @@ import pytest
 from core.report_export import build_report_snapshot, exceeds_threshold, export_sarif
 from core.assessment import Assessment, AssessmentError, CoverageKey, MAX_BYTES
 from core.artifact_store import ArtifactStore, ArtifactStoreError
+from core.http_evidence import HttpEvidenceError, normalize_http_exchange
 from core.access_control import AccessControl, AccessStore, AccessError
 
 
@@ -229,7 +230,8 @@ def api(report, monkeypatch, tmp_path):
                      AccessError=AccessError,
                      access_control=AccessControl("test-api-key", AccessStore(tmp_path / "access.sqlite3")),
                      Assessment=Assessment, AssessmentError=AssessmentError, CoverageKey=CoverageKey, MAX_BYTES=MAX_BYTES,
-                     ArtifactStore=ArtifactStore, ArtifactStoreError=ArtifactStoreError,
+                      ArtifactStore=ArtifactStore, ArtifactStoreError=ArtifactStoreError,
+                      HttpEvidenceError=HttpEvidenceError, normalize_http_exchange=normalize_http_exchange,
                      _assessment_lock=threading.RLock(), _assessment_cache={},
                       orchestrator=SimpleNamespace(get_session_report=get_report, archive_session=archive,
                          prepare_session_deletion=AsyncMock(return_value={"status": "success"}),
@@ -244,7 +246,7 @@ def api(report, monkeypatch, tmp_path):
              "_temporary_download", "_download_response", "download_session_report", "download_session_report_pdf",
              "download_session_report_md", "download_session_archive", "_metadata_archive",
              "_bounded_json_body", "_assessment_snapshot", "import_session_assessment", "get_session_assessment",
-             "update_session_coverage", "_session_artifacts", "get_session_artifacts", "download_artifact_content",
+              "update_session_coverage", "_session_artifacts", "get_session_artifacts", "import_http_exchange_evidence", "download_artifact_content",
              "record_finding_verification", "_delete_sessions", "delete_session", "delete_all_sessions",
              "get_session_events", "get_session_jobs", "get_pending_commands", "get_identity", "root", "health_check",
              "TargetRequest", "CommandRequest", "ApprovalRequest", "start_session", "list_sessions",
@@ -252,8 +254,9 @@ def api(report, monkeypatch, tmp_path):
              "list_all_vulnerabilities", "execute_command", "approve_command", "broadcast_message", "websocket_endpoint",
              "_require_session_report", "evaluate_configuration_preflight", "get_session_completeness",
              "get_session_preflight", "get_session_operations", "record_session_waiver", "get_session_model_summary",
-             "get_session_model_events", "get_session_sources", "import_session_source", "get_session_handoffs", "run_session_handoff",
-              "_session_handoff", "_run_session_work", "_import_source_snapshot", "_purge_session_access",
+              "get_session_model_events", "get_session_sources", "import_session_source", "get_session_handoffs", "run_session_handoff",
+              "run_session_review_batch", "_session_review_batch",
+               "_session_handoff", "_run_session_work", "_import_source_snapshot", "_purge_session_access",
               "_session_evidence_bindings", "_expand_evidence_refs", "_revoke_source_evidence", "_filter_session_evidence_refs"}
     nodes = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
     assert len(nodes) == len(names)
@@ -301,6 +304,12 @@ def test_report_routes_require_auth_and_return_404(api, suffix):
     client, _, _, _ = api
     assert client.get(f"/api/sessions/s1/{suffix}").status_code == 401
     assert client.get(f"/api/sessions/missing/{suffix}", headers={"X-API-Key": "test-api-key"}).status_code == 404
+
+
+def test_api_session_creation_defaults_to_manual_approval(api):
+    _, namespace, _, _ = api
+    request = namespace["TargetRequest"](ip="192.0.2.1", authorization_confirmed=True)
+    assert request.auto_approve is False
 
 
 def test_json_and_sarif_routes_use_snapshot(api, report):
@@ -496,6 +505,47 @@ def test_artifact_default_root_and_encryption_key(api, monkeypatch):
     response = client.get(url, headers=headers)
     assert response.status_code == 503
     assert "sensitive" not in response.text and str(root) not in response.text
+
+
+def test_operator_http_exchange_import_is_encrypted_redacted_and_scoped(persisted_api, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    client, _, orchestrator, session_id = persisted_api
+    orchestrator.sessions[session_id].scope_allowlist = "192.0.2.1"
+    key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("KMN_EVIDENCE_KEY", key)
+    payload = {
+        "request": {
+            "method": "GET", "url": "https://192.0.2.1/api/users/7?token=not-retained",
+            "headers": {"Authorization": "Bearer not-retained", "Cookie": "sid=not-retained",
+                        "Accept": "application/json"},
+            "body": "request secret not retained",
+        },
+        "response": {
+            "status": 200, "headers": {"Set-Cookie": "sid=not-retained", "Content-Type": "application/json"},
+            "body": "response secret not retained",
+        },
+    }
+    response = client.post(
+        f"/api/sessions/{session_id}/artifacts/http-exchange", json=payload,
+        headers={"X-API-Key": "test-api-key"},
+    )
+    assert response.status_code == 200, response.text
+    manifest = response.json()["artifact"]
+    assert manifest["encrypted"] is True
+    store = ArtifactStore(os.environ["KMN_EVIDENCE_DIR"], key=key)
+    stored = store.read(manifest["id"]).decode("utf-8")
+    assert "not-retained" not in stored
+    assert "request secret" not in stored and "response secret" not in stored
+    assert "api/users/7" in stored
+    assert orchestrator.sessions[session_id].evidence[-1]["type"] == "operator_http_exchange"
+
+    payload["request"]["url"] = "https://outside.invalid/api/users/7"
+    rejected = client.post(
+        f"/api/sessions/{session_id}/artifacts/http-exchange", json=payload,
+        headers={"X-API-Key": "test-api-key"},
+    )
+    assert rejected.status_code == 400
 
 
 @pytest.fixture

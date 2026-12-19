@@ -4,6 +4,37 @@ All notable changes are documented here. Follows [Keep a Changelog](https://keep
 
 ---
 
+## [Unreleased] — Scoped autonomous controls and protected evidence
+
+### Added
+- Fernet encryption for credential-table secrets, a private per-user key file,
+  keyed fingerprints for validation updates, and startup migration of legacy rows.
+- Full-auto eligibility checks requiring authorization, captured non-empty scope,
+  Docker execution, externally attested egress enforcement, and an attested tool
+  image. Full-auto sessions restored after restart now wait for operator review.
+- Operator-triggered multi-role review over session-owned finding/source/evidence
+  references. Specialists remain analysis-only; results are hypotheses, not proof.
+- Operator-imported HTTP exchange evidence for in-scope GET/HEAD/OPTIONS requests.
+  The encrypted artifact retains metadata and body digests only; it performs no
+  network I/O and is not replayable.
+
+### Changed
+- Credential usernames and secret values are no longer included in model prompts;
+  the local adapter remains responsible for applying stored credentials.
+- Safe follow-up automation no longer auto-runs high-risk playbook commands.
+- API session creation now defaults routine auto-approval to off, matching the
+  dashboard. Session policy status distinguishes requested full-auto from effective
+  eligibility and explains policy blockers.
+- Legacy plaintext credential rows are encrypted during startup migration. Old
+  session snapshots are scrubbed; old backups, command records, and captured
+  output are not rewritten by this migration.
+
+### Verification
+- Added offline coverage for credential migration/encryption, full-auto policy,
+  restart re-approval, HTTP evidence redaction/scope, and prompt secret exclusion.
+
+---
+
 ## [2.6.2] — 2026-09-08 — Logic-bug fixes & full-autonomy approval parity
 
 ### Fixed

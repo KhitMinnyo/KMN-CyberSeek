@@ -4,7 +4,7 @@ prompts instruct the model to treat fenced tool output as untrusted data."""
 
 import ai.prompts as prompts
 from core.observations import project_untrusted_output, prompt_observation
-from tests._helpers import make_orch
+from tests._helpers import make_orch, make_session
 
 
 # ── non-interactive command safety ───────────────────────────────────────────
@@ -110,3 +110,17 @@ def test_strategist_prompt_has_no_suggested_command_field():
     # The strategist must NOT be able to emit an executable command — that is the
     # tactical engine's job. Its schema is plan/progress only.
     assert "suggested_command" not in prompts.STRATEGIST_PROMPT
+
+
+def test_credential_prompt_projection_never_contains_account_or_secret_values():
+    orch = make_orch()
+    session = make_session()
+    session.credentials = [{
+        "username": "private-user", "secret": "private-password",
+        "secret_type": "password", "service": "ssh", "host": "127.0.0.1",
+        "validated": True,
+    }]
+    prompt_view = orch._format_credentials_for_ai(session)
+    assert "private-user" not in prompt_view
+    assert "private-password" not in prompt_view
+    assert "credential-1" in prompt_view and "service=ssh" in prompt_view

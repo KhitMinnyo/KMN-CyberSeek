@@ -16,6 +16,7 @@ import stat
 import sys
 import tempfile
 import threading
+import uuid
 import zipfile
 from pathlib import Path
 from dotenv import load_dotenv, set_key
@@ -38,6 +39,7 @@ from core.validators import is_valid_target, is_cidr
 from core.report_export import build_report_snapshot, export_sarif
 from core.assessment import Assessment, AssessmentError, CoverageKey, MAX_BYTES
 from core.artifact_store import ArtifactStore, ArtifactStoreError
+from core.http_evidence import HttpEvidenceError, normalize_http_exchange
 from core.access_control import AccessControl, AccessStore, AccessError
 
 # Single source of truth for the version (see _version.py / bump_version.py).
@@ -145,7 +147,7 @@ async def enforce_api_key(request: Request, call_next):
         for key, value in request.query_params.multi_items():
             references.extend(access_control.session_references({key: value}))
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            limit = 16384 if path.endswith(("/verification", "/waivers", "/handoffs", "/preflight")) else MAX_BYTES
+            limit = 16384 if path.endswith(("/verification", "/waivers", "/handoffs", "/handoffs/review", "/preflight")) else MAX_BYTES
             body = bytearray()
             async for chunk in request.stream():
                 if len(body) + len(chunk) > limit:
@@ -240,7 +242,7 @@ class TargetRequest(BaseModel):
     ip: str = Field(..., description="Target IP address, hostname, or CIDR subnet (e.g. 192.168.1.0/24)")
     domain: Optional[str] = Field(None, description="Optional domain name")
     session_name: Optional[str] = Field(None, description="Custom session name")
-    auto_approve: bool = Field(True, description="Auto-run routine low/medium risk commands")
+    auto_approve: bool = Field(False, description="Auto-run routine low/medium risk commands; disabled unless explicitly requested")
     max_auto_depth: int = Field(25, description="Maximum consecutive auto-executed commands before an automatic strategic re-plan in full-auto mode or an approval checkpoint in convenience auto-approve mode")
     objective: Optional[str] = Field(
         None,
@@ -418,13 +420,15 @@ async def evaluate_configuration_preflight(request: Request):
     """Configuration-only readiness; never start a scan or probe a provider."""
     from core.preflight import evaluate_preflight
     payload = await _bounded_json_body(request, limit=16384)
-    if (set(payload) - {"target", "authorization_confirmed", "scope_allowlist"}
+    if (set(payload) - {"target", "authorization_confirmed", "scope_allowlist", "full_auto"}
             or not isinstance(payload.get("target"), str)
             or type(payload.get("authorization_confirmed")) is not bool
-            or ("scope_allowlist" in payload and not isinstance(payload["scope_allowlist"], str))):
+            or ("scope_allowlist" in payload and not isinstance(payload["scope_allowlist"], str))
+            or ("full_auto" in payload and type(payload["full_auto"]) is not bool)):
         raise HTTPException(400, "Invalid preflight configuration")
     return await asyncio.to_thread(evaluate_preflight, payload["target"], payload["authorization_confirmed"],
-                                   payload.get("scope_allowlist"), ai_connector, scanner)
+                                   payload.get("scope_allowlist"), ai_connector, scanner,
+                                   payload.get("full_auto", False))
 
 
 def _require_session_report(session_id):
@@ -595,6 +599,80 @@ async def run_session_handoff(session_id: str, request: Request):
     return await _run_session_work(session_id, _session_handoff(session_id, request, epoch), "specialist_handoff", epoch)
 
 
+@app.post("/api/sessions/{session_id}/handoffs/review")
+async def run_session_review_batch(session_id: str, request: Request):
+    _require_session_report(session_id)
+    epoch = orchestrator._session_epoch(session_id)
+    return await _run_session_work(
+        session_id, _session_review_batch(session_id, request, epoch),
+        "specialist_review_batch", epoch,
+    )
+
+
+async def _session_review_batch(session_id, request, epoch):
+    """Run a bounded set of analysis-only specialists over operator-selected evidence."""
+    from core.specialists import ContextReference, HandoffBudgetExceeded, SpecialistService
+    from core.specialist_review import run_review_batch
+
+    payload = await _bounded_json_body(request, limit=16384)
+    roles = payload.get("roles")
+    question = payload.get("question")
+    raw_references = payload.get("references")
+    if (set(payload) != {"roles", "question", "references"}
+            or not isinstance(roles, list) or not 2 <= len(roles) <= 4
+            or any(not isinstance(role, str) or role not in {"authorization", "api", "source", "evidence"}
+                   for role in roles)
+            or len(set(roles)) != len(roles)
+            or not isinstance(question, str) or not 1 <= len(question.strip()) <= 4096
+            or not isinstance(raw_references, list) or not 1 <= len(raw_references) <= 16):
+        raise HTTPException(400, "Invalid bounded review request")
+
+    report = _require_session_report(session_id)
+    allowed = {"source:" + source["source_id"] for source in access_control.store.sources(session_id)}
+    allowed.update("finding:" + str(finding["finding_id"])
+                   for finding in report.get("vulnerabilities", []) if finding.get("finding_id"))
+    allowed.update("evidence:" + str(evidence["evidence_id"])
+                   for evidence in report.get("evidence", []) if evidence.get("evidence_id"))
+    references = []
+    for reference in raw_references:
+        if (not isinstance(reference, dict) or set(reference) != {"ref", "summary"}
+                or not isinstance(reference["ref"], str) or reference["ref"] not in allowed
+                or not isinstance(reference["summary"], str) or len(reference["summary"]) > 512
+                or any(ord(char) < 32 and char not in "\t\n\r" for char in reference["summary"])):
+            raise HTTPException(400, "Review references must belong to this session")
+        references.append(ContextReference(reference["ref"], reference["summary"]))
+    if len({reference.ref for reference in references}) != len(references):
+        raise HTTPException(400, "Review references must be distinct")
+
+    async with _specialist_slots:
+        if orchestrator._stale_execution(session_id, epoch):
+            raise HTTPException(409, "Session work invalidated")
+        report = _require_session_report(session_id)
+        service = SpecialistService(
+            ai_connector, access_control.store.path, session_id,
+            credentials=report.get("credentials"), concurrency=2, max_handoffs=4,
+        )
+        try:
+            try:
+                results = await run_review_batch(
+                    service, session_id, roles, question, tuple(references)
+                )
+            except HandoffBudgetExceeded:
+                raise HTTPException(429, "Session specialist review budget exhausted") from None
+            except ValueError:
+                raise HTTPException(400, "Invalid bounded review request") from None
+            if orchestrator._stale_execution(session_id, epoch):
+                raise HTTPException(409, "Session work invalidated")
+            orchestrator._record_event(session_id, "specialist_review_completed", {
+                "roles": roles, "handoff_ids": [result["handoff_id"] for result in results],
+                "analysis_only": True, "verified": False,
+            })
+            return {"session_id": session_id, "analysis_only": True, "verified": False,
+                    "results": results}
+        finally:
+            service.close()
+
+
 async def _session_handoff(session_id, request, epoch):
     from core.specialists import ContextReference, SpecialistRequest, SpecialistService
     from core.model_telemetry import model_call_context
@@ -714,7 +792,11 @@ async def set_session_full_auto(session_id: str, request: FullAutoRequest):
     a safety invariant, not a convenience setting. Intended for isolated lab
     targets only.
     """
-    if not orchestrator.set_session_full_auto(session_id, request.enabled):
+    try:
+        changed = orchestrator.set_session_full_auto(session_id, request.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    if not changed:
         raise HTTPException(status_code=404, detail="Session not found")
     return {"session_id": session_id, "full_auto": request.enabled}
 
@@ -1045,6 +1127,68 @@ def get_session_artifacts(session_id: str):
     _, manifests = _session_artifacts(session_id)
     return JSONResponse({"session_id": session_id, "artifacts": manifests, "count": len(manifests)},
                         headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/sessions/{session_id}/artifacts/http-exchange")
+async def import_http_exchange_evidence(session_id: str, request: Request):
+    """Store a redacted, operator-captured HTTP exchange; this endpoint performs no network I/O."""
+    if request.state.principal.role not in {"operator", "reviewer", "admin"}:
+        raise HTTPException(status_code=403, detail="Operator role required")
+    key = os.getenv("KMN_EVIDENCE_KEY")
+    if not key:
+        raise HTTPException(status_code=503, detail="Encrypted evidence storage must be configured for HTTP imports")
+    session = orchestrator.sessions.get(session_id) or orchestrator._read_session_snapshot(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if not session.authorization_confirmed:
+        raise HTTPException(status_code=409, detail="Authorized session required")
+    try:
+        payload = await _bounded_json_body(request, limit=131072)
+        normalized = normalize_http_exchange(payload, session.scope_allowlist)
+    except (ValueError, HttpEvidenceError):
+        raise HTTPException(status_code=400, detail="Invalid or out-of-scope HTTP exchange") from None
+
+    def store_exchange():
+        store = ArtifactStore(
+            os.getenv("KMN_EVIDENCE_DIR") or Path(orchestrator.db_path).parent / "evidence",
+            key=key,
+            max_bytes=int(os.getenv("KMN_EVIDENCE_MAX_BYTES", str(16 * 1024 * 1024))),
+        )
+        capture = store.capture(
+            orchestrator._artifact_session_id(session_id), uuid.uuid4().hex, "output"
+        )
+        try:
+            capture.write(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            manifest = capture.finalize()
+        except BaseException:
+            capture.abort()
+            raise
+        evidence_data = {
+            "artifact_refs": [manifest["id"]],
+            "target": normalized["request"]["url"],
+            "method": normalized["request"]["method"],
+            "response_status": normalized["response"]["status"],
+            "capture": "operator_imported_redacted_metadata",
+        }
+        if session_id in orchestrator.sessions:
+            orchestrator.add_evidence(session_id, "operator_http_exchange", evidence_data)
+        else:
+            connection = orchestrator._db_connect()
+            try:
+                with connection:
+                    connection.execute(
+                        "INSERT INTO evidence (session_id,evidence_type,evidence_data,timestamp) VALUES (?,?,?,?)",
+                        (session_id, "operator_http_exchange", json.dumps(evidence_data), datetime.now()),
+                    )
+            finally:
+                connection.close()
+        return manifest
+
+    try:
+        manifest = await asyncio.to_thread(store_exchange)
+    except (ArtifactStoreError, OSError, ValueError, sqlite3.Error):
+        raise HTTPException(status_code=503, detail="Encrypted evidence storage unavailable") from None
+    return JSONResponse({"session_id": session_id, "artifact": manifest}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/sessions/{session_id}/artifacts/{artifact_id}/content")

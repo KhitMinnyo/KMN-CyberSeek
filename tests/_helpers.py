@@ -24,6 +24,7 @@ def make_orch(provider="api"):
     orch._live_output = {}
     orch._findings_indexes = {}
     orch._missing_tools = []
+    orch._credential_vault = None
     orch._background_tasks = {}
     # No-op the persistence + evidence side effects so unit tests stay DB-free.
     orch.add_evidence = lambda *a, **k: None

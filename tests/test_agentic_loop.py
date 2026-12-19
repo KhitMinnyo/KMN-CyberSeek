@@ -610,6 +610,7 @@ def test_full_auto_critique_reject_no_unbound_error():
     UnboundLocalError failed the whole loop turn ('Agentic loop error')."""
     import core.orchestrator as orch_mod
     orch = _loop_orch()
+    orch._full_auto_active = lambda session: True
     s = make_session(services=[svc(80, "http")])
     orch.sessions[s.session_id] = s
     s.status = "executing"
@@ -644,6 +645,7 @@ def test_full_auto_critique_unavailable_routes_to_manual_approval():
     reject — and must NEVER auto-execute."""
     import core.orchestrator as orch_mod
     orch = _loop_orch()
+    orch._full_auto_active = lambda session: True
     s = make_session(services=[svc(80, "http")])
     orch.sessions[s.session_id] = s
     s.status = "executing"
@@ -677,6 +679,7 @@ def test_full_auto_critique_unavailable_routes_to_manual_approval():
 def test_full_auto_depth_forces_replan_without_manual_approval():
     import core.orchestrator as orch_mod
     orch = _loop_orch()
+    orch._full_auto_active = lambda session: True
     s = make_session(authorization_confirmed=True)
     s.status = "executing"
     s.max_auto_depth = 1
@@ -712,6 +715,7 @@ def test_session_full_auto_bypasses_approval_without_global_flag():
     drives the same auto-depth-replan path from session.full_auto instead."""
     import core.orchestrator as orch_mod
     orch = _loop_orch()
+    orch._full_auto_active = lambda session: True
     s = make_session(authorization_confirmed=True, full_auto=True)
     s.status = "executing"
     s.max_auto_depth = 1
@@ -752,6 +756,7 @@ def test_set_session_full_auto_toggles_and_persists():
     fake_conn = MagicMock()
     fake_conn.cursor.return_value = fake_cursor
     orch._db_connect = MagicMock(return_value=fake_conn)
+    orch._full_auto_block_reason = lambda session: None
 
     ok = orch.set_session_full_auto(s.session_id, True)
     assert ok is True

@@ -35,6 +35,8 @@ closed; it never falls back from Docker to local execution.
 | `KMN_MAX_QUEUED_EXECUTIONS` | `32` | Maximum queued executions; `0` rejects waiting work. |
 | `KMN_EVIDENCE_DIR` | database-sibling `evidence` | Restricted raw evidence store. |
 | `KMN_EVIDENCE_KEY` | empty | Supplied Fernet key; empty means permission protection only. |
+| `KMN_CREDENTIALS_KEY` | unset | Optional externally managed Fernet key for persisted credential secrets. |
+| `KMN_CREDENTIALS_KEY_FILE` | user config directory | Private Fernet key file; created on first credential write if no explicit key is configured. |
 | `KMN_EVIDENCE_MAX_BYTES` | `67108864` | Retained prefix byte cap per subprocess stream. |
 | `KMN_ASSESSMENT_DIR` | database-sibling `assessments` | Inventory/coverage snapshots. |
 | `KMN_AUTH_PRINCIPALS_FILE` | unset | Optional multi-user hashed-token principal configuration. |
@@ -120,6 +122,8 @@ Relevant authenticated endpoints include:
 | GET | `/telemetry/events` | Read metadata-only model call events. |
 | POST | `/sources/import` | Import a bounded source manifest or SARIF metadata document. |
 | POST | `/handoffs` | Request bounded, analysis-only specialist reasoning. |
+| POST | `/handoffs/review` | Run 2-4 selected analysis-only specialists over session-owned evidence references. |
+| POST | `/artifacts/http-exchange` | Import encrypted, redacted metadata from an operator-captured in-scope HTTP exchange. |
 
 These paths are relative to `/api/sessions/{session_id}`. Review requests accept
 `acknowledge_review: true`, `kind`, `result`, `method`, `artifact_refs`, and optional
@@ -193,6 +197,46 @@ cannot contain secrets. Review before sharing. DOCX/PDF/Markdown and archives ma
 contain commands, credentials, and output; treat them as restricted deliverables.
 
 ## Evidence Protection and Retention
+
+Credential-table secrets are Fernet-encrypted before SQLite persistence. If no
+`KMN_CREDENTIALS_KEY` is supplied, the service creates a mode-`0600` key at
+`$XDG_CONFIG_HOME/kmn-cyberseek/credentials.key` (default
+`~/.config/kmn-cyberseek/credentials.key`). Existing plaintext credential rows
+are migrated at startup; SQLite secure-delete, WAL checkpointing, and vacuuming
+remove the migrated values from the active database files. Credential lists are
+also omitted from the session JSON snapshot and hydrated from the encrypted
+credential table. This cannot rewrite old backups, copied databases, logs, or
+command output. Back up the key separately from the database; losing it makes
+encrypted credentials unavailable. Key rotation is not automated.
+
+`POST /api/sessions/{session_id}/artifacts/http-exchange` performs no network
+requests. It accepts operator-supplied GET/HEAD/OPTIONS exchanges only, requires
+an authorized session and configured `KMN_EVIDENCE_KEY`, and rejects origins
+outside the session's captured scope. The committed artifact contains only the
+origin/path, an allowlist of non-authentication headers, response status, and
+body byte counts/SHA-256 digests. Query strings, fragments, cookies, authorization
+headers, and raw bodies are discarded. Paths can still contain sensitive values;
+sanitize those before import. The artifact can be attached to a finding through
+the existing operator verification workflow. It is not replayable traffic and
+does not establish verification by itself.
+
+`POST /api/sessions/{session_id}/handoffs/review` is operator-triggered and
+admits 2-4 bounded roles against 1-16 distinct, session-owned references. It uses
+the persisted four-handoff session budget, returns hypotheses and missing
+evidence only, and records result hashes/citations plus a minimal session event.
+Specialists cannot run tools, spawn agents, change coverage, create findings, or
+verify a result. This is bounded parallel analysis, not an autonomous scan queue.
+
+Full-auto remains off by default. Enabling it for a session now requires explicit
+authorization, a non-empty captured target scope, Docker execution, an attested
+externally enforced scoped egress network, and an attested preprovisioned tool
+image. If any prerequisite is absent, high-risk work stays approval-gated. A
+session restored after backend restart has full-auto disabled and waits for an
+operator to resume/re-enable it; interrupted side effects still require
+reconciliation. API requests also default `auto_approve` to false; routine
+LOW/MEDIUM automation must be explicitly selected per session. Session reports
+and preflight include requested versus effective full-auto state and the blocking
+reason, so a configured flag is not presented as active execution authority.
 
 Artifact directories use `0700`, files use `0600`, and generated identifiers avoid
 target-controlled filenames. Committed artifacts cannot be overwritten through

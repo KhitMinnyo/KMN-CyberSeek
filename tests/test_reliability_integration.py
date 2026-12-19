@@ -25,6 +25,7 @@ from tests._helpers import make_orch
 @pytest.fixture
 def orch(tmp_path, monkeypatch):
     monkeypatch.setenv("SCOPE_ALLOWLIST", "")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("KMN_EXECUTION_BACKEND", raising=False)
     monkeypatch.delenv("KMN_DOCKER_IMAGE", raising=False)
     monkeypatch.setenv("KMN_EVIDENCE_DIR", str(tmp_path / "evidence"))
@@ -40,6 +41,7 @@ def orch(tmp_path, monkeypatch):
     instance._sessions_to_auto_resume = []
     instance._commands_to_auto_resume = []
     instance._init_database()
+    instance._save_credential_db = Orchestrator._save_credential_db.__get__(instance)
     instance._save_session_status = Orchestrator._save_session_status.__get__(instance)
     instance.add_evidence = Orchestrator.add_evidence.__get__(instance)
     instance.queue_for_approval = Orchestrator.queue_for_approval.__get__(instance)
@@ -62,6 +64,19 @@ def sid(orch):
 def finding(**extra):
     return {"host": "127.0.0.1", "port": 80, "name": "Example finding",
             "source_tool": "nmap-vuln-script", "target": "127.0.0.1:80", **extra}
+
+
+def test_policy_status_reports_effective_automation_not_just_flags(orch):
+    session_id = sid(orch)
+    session = orch.sessions[session_id]
+    assert session.auto_approve is False
+    preflight = orch.get_session_preflight(session_id)
+    assert preflight["automation"]["requested"] is False
+    assert preflight["automation"]["active"] is False
+    report = orch.get_session_report(session_id)
+    assert report["session"]["auto_approve_low_medium"] is False
+    assert report["session"]["full_auto_active"] is False
+    assert report["session"]["full_auto_block_reason"]
 
 
 def verified_finding():
@@ -641,13 +656,79 @@ def test_interrupted_operations_never_auto_reexecute(orch, phase):
 def test_pending_commands_remain_pending_under_full_auto_recovery(orch):
     session_id = sid(orch)
     orch.sessions[session_id].full_auto = True
+    with sqlite3.connect(orch.db_path) as connection:
+        connection.execute("UPDATE sessions SET full_auto_mode=1 WHERE session_id=?", (session_id,))
     logical_id = orch.queue_for_approval(session_id, "curl http://127.0.0.1")
     orch.sessions[session_id].status = "ready"
     orch._save_session_status(session_id, orch.sessions[session_id])
     orch.sessions.clear()
     orch._restore_sessions()
     assert orch.pending_commands[logical_id]["status"] == "pending"
+    assert orch.sessions[session_id].full_auto is False
+    assert orch.sessions[session_id]._full_auto_reapproval_required is True
+    assert orch.sessions[session_id].pause_reason == "operator_resume_required"
     assert not orch._commands_to_auto_resume and not orch._sessions_to_auto_resume
+
+
+def test_global_full_auto_recovery_requires_explicit_reapproval(orch, monkeypatch):
+    import core.orchestrator as orchestrator_module
+
+    session_id = sid(orch)
+    orch.sessions[session_id].status = "ready"
+    orch._save_session_status(session_id, orch.sessions[session_id])
+    orch.sessions.clear()
+    monkeypatch.setattr(orchestrator_module, "FULL_AUTO_MODE", True)
+    orch._restore_sessions()
+    restored = orch.sessions[session_id]
+    assert restored._full_auto_reapproval_required
+    assert restored.status == "paused"
+    assert restored.pause_reason == "operator_resume_required"
+    assert not orch._sessions_to_auto_resume
+
+
+def test_credential_rows_are_encrypted_and_legacy_rows_migrate(orch):
+    session_id = sid(orch)
+    record = {"username": "lab-user", "secret": "private-value", "secret_type": "password",
+              "discovered_at": "2026-01-01T00:00:00"}
+    orch._save_credential_db(session_id, record)
+    orch.sessions[session_id].credentials = [record]
+    orch._save_session_status(session_id, orch.sessions[session_id])
+    with sqlite3.connect(orch.db_path) as connection:
+        stored = connection.execute(
+            "SELECT secret,secret_fingerprint FROM credentials WHERE username='lab-user'"
+        ).fetchone()
+        saved_snapshot = connection.execute(
+            "SELECT record_json FROM sessions WHERE session_id=?", (session_id,)
+        ).fetchone()[0]
+    assert stored[0].startswith("fernet:v1:") and "private-value" not in stored[0]
+    assert orch._credential_vault.decrypt(stored[0]) == "private-value"
+    assert len(stored[1]) == 64
+    assert "private-value" not in saved_snapshot and "credentials" not in saved_snapshot
+
+    with sqlite3.connect(orch.db_path) as connection:
+        connection.execute(
+            "INSERT INTO credentials (session_id,username,secret,discovered_at) VALUES (?,?,?,?)",
+            (session_id, "legacy-user", "legacy-private-value", "2026-01-01T00:00:00"),
+        )
+        connection.execute(
+            "UPDATE sessions SET record_json=? WHERE session_id=?",
+            (json.dumps({"credentials": [{"username": "legacy-user", "secret": "legacy-private-value"}]}),
+             session_id),
+        )
+    orch._migrate_credential_secrets()
+    with sqlite3.connect(orch.db_path) as connection:
+        legacy = connection.execute(
+            "SELECT secret,secret_fingerprint FROM credentials WHERE username='legacy-user'"
+        ).fetchone()
+        snapshot_json = connection.execute(
+            "SELECT record_json FROM sessions WHERE session_id=?", (session_id,)
+        ).fetchone()[0]
+    assert legacy[0].startswith("fernet:v1:")
+    assert orch._credential_vault.decrypt(legacy[0]) == "legacy-private-value"
+    assert len(legacy[1]) == 64
+    assert "legacy-private-value" not in snapshot_json and "credentials" not in snapshot_json
+    snapshot = orch._read_session_snapshot(session_id)
+    assert {c["secret"] for c in snapshot.credentials} == {"private-value", "legacy-private-value"}
 
 
 @pytest.mark.parametrize("failure_phase", ["prepare", "dispatching"])
